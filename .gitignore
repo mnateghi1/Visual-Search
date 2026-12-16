@@ -1,0 +1,4 @@
+.venv
+.env
+.qdrant-initialized
+test_dinov2.py

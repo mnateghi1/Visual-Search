@@ -1,0 +1,6 @@
+product_id,image_id,image_path,image_url,category_id
+1001,5001,data/products/1001.jpg,,10
+1002,5002,data/products/1002.jpg,,10
+1003,5003,data/products/1003.jpg,,20
+1004,5004,data/products/1004.jpg,,20
+1005,5005,data/products/1005.jpg,,30
