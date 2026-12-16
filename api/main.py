@@ -1,30 +1,31 @@
-# مدیریت چرخه عمر برنامه FastAPI
+# مدیریت زمان و تأخیر بین تلاش‌های اتصال
+import time
 from contextlib import asynccontextmanager
 
-# خواندن تصویر از حافظه بدون ذخیره روی دیسک
+# مدیریت تصاویر و فایل‌های آپلودشده
 from io import BytesIO
 
-# پردازش تصاویر
+# ابزارهای اصلی پردازش تصویر
 from PIL import Image, UnidentifiedImageError
 
-# کتابخانه PyTorch برای اجرای مدل هوش مصنوعی
+# PyTorch و کتابخانه‌های DINOv2
 import torch
-
-# ابزارهای موردنیاز FastAPI
-from fastapi import FastAPI, UploadFile, File, HTTPException, Query
-
-# بارگذاری مدل و پردازشگر تصویر DINOv2
+import torch.nn.functional as F
 from transformers import AutoImageProcessor, AutoModel
 
-# اتصال به دیتابیس برداری Qdrant
+# FastAPI
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import JSONResponse
+
+# ارتباط با Qdrant
 from qdrant_client import QdrantClient
 
 
 # ============================================================
-# 2. Configuration
+# Configuration
 # ============================================================
 
-# نام مدل DINOv2 مورد استفاده
+# نام مدل مورد استفاده برای استخراج ویژگی‌های تصویری
 MODEL_NAME = "facebook/dinov2-small"
 
 # آدرس سرور Qdrant
@@ -33,21 +34,30 @@ QDRANT_URL = "http://localhost:6333"
 # نام Collection در Qdrant
 COLLECTION_NAME = "atramart_products"
 
-# تعداد ابعاد بردار خروجی مدل DINOv2
+# ابعاد embedding خروجی DINOv2 Small
 VECTOR_SIZE = 384
 
 # اجرای مدل فقط روی CPU
 DEVICE = torch.device("cpu")
 
-# حداکثر حجم تصویر ورودی: 10 مگابایت
+# حداکثر حجم تصویر قابل آپلود: 10 مگابایت
 MAX_IMAGE_SIZE = 10 * 1024 * 1024
 
-# فرمت‌های تصویری مجاز
-ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
+# فرمت‌های مجاز تصاویر
+ALLOWED_IMAGE_FORMATS = {
+    "JPEG",
+    "PNG",
+    "WEBP",
+}
+
+# تنظیمات اتصال به Qdrant
+QDRANT_TIMEOUT = 5
+QDRANT_MAX_RETRIES = 5
+QDRANT_RETRY_DELAY = 3
 
 
 # ============================================================
-# 3. Global Variables
+# Global Variables
 # ============================================================
 
 # پردازشگر تصویر DINOv2
@@ -59,359 +69,742 @@ model = None
 # کلاینت اتصال به Qdrant
 client = None
 
+# زمان شروع اجرای API
+application_start_time = None
+
+# شمارنده درخواست‌های جستجو
+search_metrics = {
+    "total_requests": 0,
+    "successful_requests": 0,
+    "failed_requests": 0,
+}
+
 
 # ============================================================
-# 4. Application Lifespan
+# Qdrant Connection
+# ============================================================
+
+def connect_to_qdrant(
+    max_retries: int = QDRANT_MAX_RETRIES,
+    retry_delay: int = QDRANT_RETRY_DELAY,
+):
+    """
+    ایجاد اتصال به Qdrant با تعداد تلاش محدود.
+
+    در صورت ناموفق بودن اتصال، چند بار تلاش مجدد انجام می‌شود.
+    اگر اتصال برقرار نشود، برنامه با خطای مشخص متوقف خواهد شد.
+    """
+
+    # ساخت کلاینت با Timeout مشخص
+    qdrant_client = QdrantClient(
+        url=QDRANT_URL,
+        timeout=QDRANT_TIMEOUT,
+    )
+
+    # تلاش برای برقراری ارتباط با Qdrant
+    for attempt in range(1, max_retries + 1):
+        try:
+            # دریافت فهرست Collectionها برای بررسی اتصال
+            qdrant_client.get_collections()
+
+            print("Successfully connected to Qdrant.")
+
+            return qdrant_client
+
+        except Exception as error:
+
+            # نمایش خطای اتصال و شماره تلاش
+            print(
+                f"Qdrant connection attempt "
+                f"{attempt}/{max_retries} failed: {error}"
+            )
+
+            # در صورت باقی ماندن تلاش‌ها، کمی صبر کن
+            if attempt < max_retries:
+                time.sleep(retry_delay)
+
+    # بستن کلاینت در صورت شکست تمام تلاش‌ها
+    qdrant_client.close()
+
+    # متوقف کردن برنامه با پیام مشخص
+    raise RuntimeError(
+        f"Could not connect to Qdrant after {max_retries} attempts."
+    )
+
+
+# ============================================================
+# Application Lifespan
 # ============================================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """
+    مدیریت چرخه عمر برنامه.
 
-    # دسترسی به متغیرهای سراسری
-    global processor, model, client
+    هنگام Startup:
+        1. بارگذاری مدل DINOv2
+        2. انتقال مدل به CPU
+        3. اتصال به Qdrant
+        4. بررسی وجود Collection
 
-    # ----------------------------------------
-    # Startup: بارگذاری منابع هنگام اجرای API
-    # ----------------------------------------
+    هنگام Shutdown:
+        1. بستن اتصال Qdrant
+    """
 
-    print("Loading DINOv2 processor...")
+    global processor, model, client, application_start_time
 
-    # بارگذاری پردازشگر تصویر
-    processor = AutoImageProcessor.from_pretrained(MODEL_NAME)
+    try:
+        # ----------------------------------------------------
+        # Load DINOv2 Processor
+        # ----------------------------------------------------
 
-    print("Loading DINOv2 model...")
+        print("Loading DINOv2 processor...")
 
-    # بارگذاری مدل DINOv2
-    model = AutoModel.from_pretrained(MODEL_NAME)
-
-    # انتقال مدل به CPU
-    model.to(DEVICE)
-
-    # قرار دادن مدل در حالت ارزیابی
-    model.eval()
-
-    print("Connecting to Qdrant...")
-
-    # ایجاد اتصال به Qdrant
-    client = QdrantClient(url=QDRANT_URL)
-
-    # بررسی وجود Collection موردنظر
-    if not client.collection_exists(COLLECTION_NAME):
-        raise RuntimeError(
-            f"Qdrant collection '{COLLECTION_NAME}' does not exist."
+        processor = AutoImageProcessor.from_pretrained(
+            MODEL_NAME
         )
 
-    print("Atramart Visual Search API is ready.")
+        # ----------------------------------------------------
+        # Load DINOv2 Model
+        # ----------------------------------------------------
 
-    # API در این نقطه آماده دریافت درخواست است
-    yield
+        print("Loading DINOv2 model...")
 
-    # ----------------------------------------
-    # Shutdown: آزادسازی منابع هنگام توقف API
-    # ----------------------------------------
+        model = AutoModel.from_pretrained(
+            MODEL_NAME
+        )
 
-    if client is not None:
-        client.close()
+        # اطمینان از اجرای مدل روی CPU
+        model.to(DEVICE)
 
-    print("Qdrant connection closed.")
+        # قرار دادن مدل در حالت inference
+        model.eval()
+
+        print("DINOv2 model loaded successfully.")
+
+        # ----------------------------------------------------
+        # Connect to Qdrant
+        # ----------------------------------------------------
+
+        print("Connecting to Qdrant...")
+
+        client = connect_to_qdrant()
+
+        # ----------------------------------------------------
+        # Check Collection
+        # ----------------------------------------------------
+
+        # بررسی وجود Collection مورد نیاز
+        if not client.collection_exists(COLLECTION_NAME):
+
+            raise RuntimeError(
+                f"Qdrant collection '{COLLECTION_NAME}' does not exist."
+            )
+
+        print(
+            f"Qdrant collection '{COLLECTION_NAME}' is ready."
+        )
+
+        # ثبت زمان شروع برنامه برای محاسبه Uptime
+        application_start_time = time.time()
+        print("Application startup completed successfully.")
+
+        # اجرای برنامه
+        yield
+
+    finally:
+
+        # ----------------------------------------------------
+        # Shutdown
+        # ----------------------------------------------------
+
+        # بستن اتصال Qdrant هنگام خاموش شدن برنامه
+        if client is not None:
+
+            client.close()
+
+            client = None
+
+            print("Qdrant connection closed.")
+
+        # آزاد کردن منابع مدل
+        model = None
+        processor = None
 
 
 # ============================================================
-# 5. Create FastAPI Application
+# FastAPI Application
 # ============================================================
 
-# ایجاد برنامه اصلی FastAPI
 app = FastAPI(
     title="Atramart Visual Search API",
-    description="Product image similarity search API",
+    description="Product visual search using DINOv2 and Qdrant.",
     version="1.0.0",
-    lifespan=lifespan
+    lifespan=lifespan,
 )
 
 
 # ============================================================
-# 6. Extract Image Embedding
+# Image Validation
 # ============================================================
 
-def extract_embedding(image: Image.Image):
+async def validate_image(file: UploadFile) -> Image.Image:
     """
-    دریافت تصویر و تبدیل آن به بردار ویژگی 384 بعدی
-    با استفاده از مدل DINOv2.
+    اعتبارسنجی فایل آپلودشده و تبدیل آن به تصویر RGB.
+
+    محدودیت‌ها:
+        - حداکثر حجم 10MB
+        - فرمت JPEG، PNG یا WEBP
     """
 
-    # آماده‌سازی تصویر برای ورود به مدل
-    inputs = processor(
-        images=image,
-        return_tensors="pt"
-    )
+    # بررسی Content-Type اولیه فایل
+    allowed_content_types = {
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+    }
 
-    # اجرای مدل بدون محاسبه گرادیان
-    with torch.inference_mode():
+    if file.content_type not in allowed_content_types:
 
-        # استخراج ویژگی‌های تصویر
-        outputs = model(**inputs)
-
-        # دریافت بردار CLS Token
-        embedding = outputs.last_hidden_state[:, 0, :]
-
-        # نرمال‌سازی بردار برای جستجوی Cosine
-        embedding = torch.nn.functional.normalize(
-            embedding,
-            p=2,
-            dim=1
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported image content type.",
         )
 
-    # تبدیل Tensor به لیست اعداد پایتون
+    # خواندن محتوای فایل
+    image_bytes = await file.read()
+
+    # بررسی حجم فایل
+    if len(image_bytes) > MAX_IMAGE_SIZE:
+
+        raise HTTPException(
+            status_code=413,
+            detail="Image size exceeds the 10MB limit.",
+        )
+
+    # جلوگیری از آپلود فایل خالی
+    if not image_bytes:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded image is empty.",
+        )
+
+    try:
+        # باز کردن تصویر با Pillow
+        image = Image.open(
+            BytesIO(image_bytes)
+        )
+
+        # بررسی فرمت واقعی تصویر
+        if image.format not in ALLOWED_IMAGE_FORMATS:
+
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported image format.",
+            )
+
+        # تبدیل تصویر به RGB
+        image = image.convert("RGB")
+
+        return image
+
+    except UnidentifiedImageError:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid image file.",
+        )
+
+    except OSError:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Could not process the uploaded image.",
+        )
+
+
+# ============================================================
+# Embedding Extraction
+# ============================================================
+
+def extract_embedding(image: Image.Image) -> list:
+    """
+    استخراج embedding تصویر با استفاده از DINOv2.
+
+    مراحل:
+        1. پردازش تصویر
+        2. اجرای مدل
+        3. استخراج CLS Token
+        4. نرمال‌سازی بردار
+        5. تبدیل به لیست قابل ذخیره در Qdrant
+    """
+
+    # اطمینان از بارگذاری مدل و Processor
+    if model is None or processor is None:
+
+        raise RuntimeError(
+            "DINOv2 model is not initialized."
+        )
+
+    # آماده‌سازی تصویر برای مدل
+    inputs = processor(
+        images=image,
+        return_tensors="pt",
+    )
+
+    # انتقال ورودی‌ها به CPU
+    inputs = {
+        key: value.to(DEVICE)
+        for key, value in inputs.items()
+    }
+
+    # غیرفعال کردن محاسبه Gradient
+    with torch.inference_mode():
+
+        # اجرای مدل DINOv2
+        outputs = model(**inputs)
+
+        # استخراج CLS Token
+        embedding = outputs.last_hidden_state[:, 0, :]
+
+        # نرمال‌سازی L2 برای جستجوی Cosine
+        embedding = F.normalize(
+            embedding,
+            p=2,
+            dim=1,
+        )
+
+    # تبدیل Tensor به لیست اعداد
     return embedding[0].cpu().tolist()
 
 
 # ============================================================
-# 7. Search Similar Images in Qdrant
+# Qdrant Similarity Search
 # ============================================================
 
-
-def find_similar_images(embedding, limit):
+def find_similar_images(
+    embedding: list,
+    limit: int,
+):
     """
     جستجوی تصاویر مشابه در Qdrant.
-    تعداد بیشتری تصویر دریافت می‌کنیم تا پس از حذف
-    محصولات تکراری، نتایج کافی باقی بماند.
+
+    برای بهبود کیفیت رتبه‌بندی محصولات،
+    تعداد بیشتری تصویر به عنوان Candidate دریافت می‌شود.
     """
 
-    # محاسبه تعداد تصاویر کاندیدا
-    # حداقل 50 تصویر و حداکثر 500 تصویر دریافت می‌کنیم
-    candidate_limit = min(max(limit * 10, 50), 500)
+    # بررسی آماده بودن اتصال
+    if client is None:
 
-    # جستجوی برداری در Qdrant
-    search_results = client.query_points(
-        collection_name=COLLECTION_NAME,
-        query=embedding,
-        limit=candidate_limit,
-        with_payload=True
+        raise RuntimeError(
+            "Qdrant client is not initialized."
+        )
+
+    # تعیین تعداد تصاویر کاندید
+    candidate_limit = min(
+        max(limit * 10, 50),
+        500,
     )
 
-    # بازگرداندن نتایج جستجو
-    return search_results.points
+    try:
+        # جستجوی برداری در Qdrant
+        response = client.query_points(
+            collection_name=COLLECTION_NAME,
+            query=embedding,
+            limit=candidate_limit,
+            with_payload=True,
+        )
 
+        # استخراج نتایج جستجو
+        return response.points
 
+    except Exception as error:
+
+        # ثبت خطای ارتباط با Qdrant
+        print(f"Qdrant search error: {error}")
+
+        # تبدیل خطای Qdrant به خطای قابل مدیریت
+        raise RuntimeError(
+            "Qdrant is currently unavailable."
+        ) from error
 
 
 # ============================================================
-# 8. Remove Duplicate Products
+# Product Ranking and Deduplication
 # ============================================================
 
-def rank_unique_products(similar_matches, limit):
+def rank_unique_products(
+    points: list,
+    limit: int,
+) -> list:
     """
-    حذف تصاویر تکراری متعلق به یک محصول
-    و نگهداری بهترین تصویر هر محصول.
+    حذف محصولات تکراری و رتبه‌بندی محصولات.
+
+    اگر از یک محصول چند تصویر مشابه پیدا شود،
+    فقط تصویری که بالاترین امتیاز شباهت را دارد نگه داشته می‌شود.
     """
 
-    # دیکشنری برای نگهداری محصولات یکتا
+    # نگهداری بهترین نتیجه هر محصول
     unique_products = {}
 
-    # پیمایش نتایج جستجوی Qdrant
-    # نتایج Qdrant بر اساس امتیاز شباهت مرتب هستند
-    for point in similar_matches:
+    # پیمایش نتایج دریافت‌شده از Qdrant
+    for point in points:
 
         # دریافت اطلاعات ذخیره‌شده در Payload
         payload = point.payload or {}
 
-        # دریافت شناسه محصول
+        # شناسه محصول
         product_id = payload.get("product_id")
 
-        # نادیده گرفتن رکوردهایی که شناسه محصول ندارند
+        # نادیده گرفتن رکوردهای فاقد شناسه محصول
         if product_id is None:
             continue
 
-        # اگر محصول قبلاً ثبت نشده باشد،
-        # اولین تصویر آن را نگهداری می‌کنیم.
-        # چون نتایج مرتب هستند، این تصویر بالاترین امتیاز را دارد.
-        if product_id not in unique_products:
+        # تبدیل امتیاز شباهت به float
+        score = float(point.score)
 
-            unique_products[product_id] = {
-                "product_id": product_id,
-                "image_id": payload.get("image_id"),
-                "image_path": payload.get("image_path"),
-                "image_url": payload.get("image_url"),
-                "score": point.score
-            }
+        # اطلاعات نتیجه فعلی
+        result = {
+            "product_id": product_id,
+            "image_id": payload.get("image_id"),
+            "image_path": payload.get("image_path"),
+            "image_url": payload.get("image_url"),
+            "score": score,
+        }
 
-    # تبدیل دیکشنری محصولات به لیست
-    results = list(unique_products.values())
+        # بررسی وجود محصول در نتایج قبلی
+        current_product = unique_products.get(product_id)
 
-    # محدود کردن تعداد نتایج به مقدار درخواستی کاربر
-    return results[:limit]
+        # نگهداری بهترین تصویر هر محصول
+        if (
+            current_product is None
+            or score > current_product["score"]
+        ):
+
+            unique_products[product_id] = result
+
+    # مرتب‌سازی محصولات بر اساس امتیاز شباهت
+    ranked_products = sorted(
+        unique_products.values(),
+        key=lambda item: item["score"],
+        reverse=True,
+    )
+
+    # بازگرداندن تعداد محصولات درخواستی
+    return ranked_products[:limit]
 
 
 # ============================================================
-# 9. Health Check Endpoint
+# Health Check
 # ============================================================
 
 @app.get("/health")
 def health_check():
     """
-    بررسی آماده بودن API و اتصال به منابع اصلی.
+    بررسی وضعیت کلی API و سرویس‌های وابسته.
+
+    موارد بررسی‌شده:
+        - وضعیت بارگذاری DINOv2
+        - وضعیت اتصال Qdrant
+        - وجود Collection
+        - ابعاد بردارهای Collection
+        - زمان پاسخ‌گویی Qdrant
     """
 
-    # بررسی بارگذاری مدل و اتصال به Qdrant
-    if model is None or client is None:
+    # بررسی بارگذاری مدل
+    model_loaded = (
+        model is not None
+        and processor is not None
+    )
+
+    # در صورت آماده نبودن مدل، سرویس سالم نیست
+    if not model_loaded:
+
         raise HTTPException(
             status_code=503,
-            detail="API services are not ready."
+            detail="DINOv2 model is not available.",
+        )
+
+    # بررسی وجود کلاینت Qdrant
+    if client is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Qdrant client is not initialized.",
         )
 
     try:
-        # بررسی وجود Collection در Qdrant
-        collection_exists = client.collection_exists(
-            COLLECTION_NAME
+        # شروع اندازه‌گیری زمان پاسخ Qdrant
+        qdrant_start_time = time.perf_counter()
+
+        # دریافت اطلاعات Collection
+        collection_info = client.get_collection(
+            collection_name=COLLECTION_NAME
         )
 
-        if not collection_exists:
+        # محاسبه زمان پاسخ بر حسب میلی‌ثانیه
+        qdrant_response_time = (
+            time.perf_counter() - qdrant_start_time
+        ) * 1000
+
+        # بررسی ابعاد بردار Collection
+        vector_size = (
+            collection_info.config.params.vectors.size
+        )
+
+        # بررسی سازگاری ابعاد بردار
+        vector_size_valid = (
+            vector_size == VECTOR_SIZE
+        )
+
+        # وضعیت تعداد نقاط ذخیره‌شده
+        points_count = collection_info.points_count
+
+        # بررسی وضعیت Collection
+        collection_status = str(
+            collection_info.status
+        )
+
+        # آماده‌سازی اطلاعات Health Check
+        health_data = {
+            "status": "healthy",
+            "model": {
+                "name": MODEL_NAME,
+                "loaded": model_loaded,
+                "device": str(DEVICE),
+                "vector_size": VECTOR_SIZE,
+            },
+            "qdrant": {
+                "connected": True,
+                "collection": COLLECTION_NAME,
+                "collection_status": collection_status,
+                "points_count": points_count,
+                "vector_size": vector_size,
+                "vector_size_valid": vector_size_valid,
+                "response_time_ms": round(
+                    qdrant_response_time,
+                    2,
+                ),
+            },
+        }
+
+        # اگر ابعاد بردار صحیح نباشد، سرویس آماده نیست
+        if not vector_size_valid:
+
+            health_data["status"] = "unhealthy"
+
             raise HTTPException(
                 status_code=503,
-                detail="Qdrant collection is unavailable."
+                detail={
+                    "message": "Collection vector size mismatch.",
+                    "health": health_data,
+                },
             )
+
+        return health_data
 
     except HTTPException:
         raise
 
-    except Exception:
+    except Exception as error:
+
+        # ثبت خطای Health Check
+        print(f"Health check error: {error}")
+
         raise HTTPException(
             status_code=503,
-            detail="Cannot connect to Qdrant."
+            detail="Qdrant health check failed.",
         )
-
-    # بازگرداندن وضعیت سرویس
-    return {
-        "status": "ok",
-        "model": MODEL_NAME,
-        "device": str(DEVICE),
-        "collection": COLLECTION_NAME
-    }
 
 
 # ============================================================
-# 10. Image Search Endpoint
+# Application Metrics
+# ============================================================
+
+@app.get("/metrics")
+def get_metrics():
+    """
+    نمایش اطلاعات عملکرد API.
+
+    اطلاعات:
+        - مدت زمان اجرای برنامه
+        - تعداد کل درخواست‌های جستجو
+        - تعداد درخواست‌های موفق
+        - تعداد درخواست‌های ناموفق
+        - درصد موفقیت درخواست‌ها
+    """
+
+    # محاسبه مدت زمان اجرای برنامه
+    if application_start_time is not None:
+
+        uptime_seconds = (
+            time.time() - application_start_time
+        )
+
+    else:
+
+        uptime_seconds = 0
+
+    # دریافت آمار درخواست‌ها
+    total_requests = search_metrics["total_requests"]
+    successful_requests = search_metrics["successful_requests"]
+    failed_requests = search_metrics["failed_requests"]
+
+    # محاسبه درصد موفقیت درخواست‌ها
+    if total_requests > 0:
+
+        success_rate = (
+            successful_requests / total_requests
+        ) * 100
+
+    else:
+
+        success_rate = 0
+
+    # بازگرداندن اطلاعات مانیتورینگ
+    return {
+        "application": {
+            "name": "Atramart Visual Search API",
+            "uptime_seconds": round(
+                uptime_seconds,
+                2,
+            ),
+        },
+        "requests": {
+            "total": total_requests,
+            "successful": successful_requests,
+            "failed": failed_requests,
+            "success_rate_percent": round(
+                success_rate,
+                2,
+            ),
+        },
+    }
+
+# ============================================================
+# Image Search Endpoint
 # ============================================================
 
 @app.post("/search")
-def search_image(
-    # تصویر ارسالی کاربر
-    image: UploadFile = File(...),
-
-    # تعداد محصولات موردنظر
-    # حداقل 1 و حداکثر 50 نتیجه
-    limit: int = Query(default=5, ge=1, le=50)
+async def search_image(
+    file: UploadFile = File(...),
+    limit: int = Query(
+        default=10,
+        ge=1,
+        le=100,
+        description="Maximum number of unique products to return.",
+    ),
 ):
     """
-    دریافت تصویر کاربر و پیدا کردن محصولات مشابه.
+    دریافت تصویر و پیدا کردن محصولات مشابه.
+
+    مراحل:
+        1. اعتبارسنجی تصویر
+        2. استخراج embedding
+        3. جستجو در Qdrant
+        4. حذف محصولات تکراری
+        5. رتبه‌بندی و بازگرداندن نتایج
     """
 
-    # ----------------------------------------
-    # Step 1: Read uploaded image
-    # ----------------------------------------
+    # بررسی آماده بودن مدل
+    if model is None or processor is None:
 
-    # خواندن تصویر با محدودیت حجم
-    image_bytes = image.file.read(MAX_IMAGE_SIZE + 1)
-
-    # بررسی حجم فایل
-    if len(image_bytes) > MAX_IMAGE_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail="Image is too large. Maximum size is 10 MB."
-        )
-
-    # بررسی خالی نبودن فایل
-    if not image_bytes:
-        raise HTTPException(
-            status_code=400,
-            detail="Uploaded image is empty."
-        )
-
-    # ----------------------------------------
-    # Step 2: Validate and open image
-    # ----------------------------------------
-
-    try:
-
-        # باز کردن تصویر از حافظه
-        uploaded_image = Image.open(
-            BytesIO(image_bytes)
-        )
-
-        # بررسی فرمت واقعی تصویر
-        if uploaded_image.format not in ALLOWED_IMAGE_FORMATS:
-            raise HTTPException(
-                status_code=400,
-                detail="Only JPEG, PNG and WEBP images are supported."
-            )
-
-        # تبدیل تصویر به RGB
-        pil_image = uploaded_image.convert("RGB")
-
-        # بستن فایل تصویر اولیه
-        uploaded_image.close()
-
-    except HTTPException:
-        raise
-
-    except (UnidentifiedImageError, OSError):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid image file."
-        )
-
-    # ----------------------------------------
-    # Step 3: Extract image embedding
-    # ----------------------------------------
-
-    try:
-
-        # تبدیل تصویر به بردار ویژگی با DINOv2
-        embedding = extract_embedding(pil_image)
-
-    except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to extract image features."
-        )
-
-    # ----------------------------------------
-    # Step 4: Search similar images
-    # ----------------------------------------
-
-    try:
-
-        # جستجوی تصاویر مشابه در Qdrant
-        similar_matches = find_similar_images(
-            embedding=embedding,
-            limit=limit
-        )
-
-    except Exception:
         raise HTTPException(
             status_code=503,
-            detail="Failed to search in Qdrant."
+            detail="DINOv2 model is not available.",
         )
 
-    # ----------------------------------------
-    # Step 5: Remove duplicate products
-    # ----------------------------------------
+    # بررسی آماده بودن Qdrant
+    if client is None:
 
-    # حذف تصاویر تکراری متعلق به یک محصول
-    # و نگهداری بهترین تصویر هر محصول
-    results = rank_unique_products(
-        similar_matches=similar_matches,
-        limit=limit
-    )
+        raise HTTPException(
+            status_code=503,
+            detail="Qdrant is not available.",
+        )
 
-    # ----------------------------------------
-    # Step 6: Return search results
-    # ----------------------------------------
+    # ثبت درخواست جدید جستجو
+    search_metrics["total_requests"] += 1
+    
+    # --------------------------------------------------------
+    # Step 1: Validate Image
+    # --------------------------------------------------------
 
-    # بازگرداندن پاسخ نهایی به درخواست‌کننده
-    return {
-        "success": True,
-        "query_filename": image.filename,
-        "results_count": len(results),
-        "results": results
-    }
+    image = await validate_image(file)
+
+    try:
+
+        # ----------------------------------------------------
+        # Step 2: Extract Embedding
+        # ----------------------------------------------------
+
+        embedding = extract_embedding(image)
+
+        # ----------------------------------------------------
+        # Step 3: Search Similar Images
+        # ----------------------------------------------------
+
+        points = find_similar_images(
+            embedding=embedding,
+            limit=limit,
+        )
+
+        # ----------------------------------------------------
+        # Step 4: Rank Unique Products
+        # ----------------------------------------------------
+
+        results = rank_unique_products(
+            points=points,
+            limit=limit,
+        )
+
+        # ----------------------------------------------------
+        # Step 5: Return Response
+        # ----------------------------------------------------
+        # ثبت درخواست موفق
+        search_metrics["successful_requests"] += 1
+        return {
+            "success": True,
+            "query_image": file.filename,
+            "total_results": len(results),
+            "results": results,
+        }
+
+    except HTTPException:
+        # ثبت درخواست ناموفق در صورت خطای اجرایی
+        search_metrics["failed_requests"] += 1
+        raise
+
+    except RuntimeError as error:
+
+        # خطاهای مربوط به ارتباط با Qdrant
+        if "Qdrant" in str(error):
+
+            raise HTTPException(
+                status_code=503,
+                detail=str(error),
+            )
+
+        # سایر خطاهای اجرایی
+        print(f"Search runtime error: {error}")
+
+        # ثبت درخواست ناموفق در صورت خطای اجرایی
+        search_metrics["failed_requests"] += 1
+        
+        raise HTTPException(
+            status_code=500,
+            detail="An error occurred while processing the image.",
+        )
+
+    except Exception as error:
+
+        # ثبت خطاهای پیش‌بینی‌نشده
+        print(f"Unexpected search error: {error}")
+
+        # ثبت درخواست ناموفق در صورت خطای اجرایی
+        search_metrics["failed_requests"] += 1
+        
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred during image search.",
+        )
